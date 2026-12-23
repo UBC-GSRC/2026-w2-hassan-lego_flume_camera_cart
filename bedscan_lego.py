@@ -7,6 +7,8 @@ Writes bedscan_YYYYMMDD-HHMMSS.csv next to the script: one row per photo with th
 and measured cart position, so photos can be matched to positions later.
 """
 import csv
+import os
+import threading
 import time
 
 import CameraCartLego as ccl
@@ -21,6 +23,10 @@ TRIGGER_ATTEMPTS = 3          # retries if the cart's ESP32 does not confirm the
 # "upstream":   go to the outlet end first, then photograph travelling toward the feeder
 #               (what the README describes).
 SCAN_DIRECTION = "downstream"
+
+
+class ScanCancelled(Exception):
+    pass
 
 
 def time_elapsed(func):
@@ -50,7 +56,11 @@ def bedscan_locations(end_mm=BEDSCAN_END_MM, step_mm=BEDSCAN_STEP_MM, direction=
 
 
 def bedscan_procedure(end_mm: int, step_mm: int, cart: ccl.CameraCartLego,
-                      direction=SCAN_DIRECTION, log_path=None):
+                      direction=SCAN_DIRECTION, log_path=None,
+                      cancel: threading.Event = None, progress=None):
+    """cancel: optional Event; set it to stop the scan cleanly between photos.
+    progress: optional callback progress(index, total, location_mm)."""
+    cancel = cancel or threading.Event()
     if not cart.get_home_status():
         raise Exception("Camera cart has not been homed. Please home the cart before starting the bed scan.")
     if not ccl.DOWNSTREAM_LIMIT_MM <= end_mm <= ccl.UPSTREAM_LIMIT_MM:
@@ -66,6 +76,10 @@ def bedscan_procedure(end_mm: int, step_mm: int, cart: ccl.CameraCartLego,
         log = csv.writer(f)
         log.writerow(["photo_index", "commanded_mm", "actual_mm", "time", "trigger_confirmed"])
         for i, location in enumerate(locations):
+            if cancel.is_set():
+                raise ScanCancelled("cancelled before photo %d of %d" % (i + 1, len(locations)))
+            if progress:
+                progress(i, len(locations), location)
             print(f"Moving to {location} mm ({i + 1}/{len(locations)})\n")
             cart.jog_absolute(location, blocking=True)
             actual = cart.get_position()[1]
@@ -75,9 +89,10 @@ def bedscan_procedure(end_mm: int, step_mm: int, cart: ccl.CameraCartLego,
             f.flush()
             if not ok:
                 raise RuntimeError(f"Cameras did not confirm the trigger at {location} mm; scan aborted.")
-            time.sleep(AUTOFOCUS_DELAY_S)
+            if cancel.wait(AUTOFOCUS_DELAY_S):          # interruptible sleep
+                raise ScanCancelled("cancelled after photo %d of %d" % (i + 1, len(locations)))
 
-    print(f"Bed scan complete ({len(locations)} photos). Position log: {log_path}")
+    print(f"Bed scan complete ({len(locations)} photos). Position log: {os.path.abspath(log_path)}")
     if locations[-1] != 0:
         print("Returning to the feeder boundary.")
         cart.jog_absolute(0, blocking=True)

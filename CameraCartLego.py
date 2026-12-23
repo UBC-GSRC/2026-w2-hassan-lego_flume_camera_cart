@@ -11,7 +11,7 @@ import sys
 import time
 from typing import List, Optional
 
-from acr_binary import Axis, Controller, BinaryCommunication
+from acr_binary import ACRTimeout, Axis, Controller, BinaryCommunication
 
 try:
     from data_bridge_controller.ESP32DataBridgeController import ESP32DataBridgeController, BridgeError
@@ -26,7 +26,10 @@ ESP32_PORT = "COM7" if sys.platform.startswith("win") else "/dev/ttyACM0"   # ed
 ENCODER_MM_PER_COUNT = 0.000471238   # rounded fallback only; the real PPU is read from the controller
 UPSTREAM_LIMIT_MM = 0                # feeder boundary
 DOWNSTREAM_LIMIT_MM = -13600         # outlet boundary (move_cart.py, jog_absolute docstring, bedscan)
+IMAGE_TRANSFER_MM = -11000           # park here to move images off the cameras
 LIMIT_TOLERANCE_MM = 1.0
+OFFSET_DEADBAND_MM = 1.0             # smaller actual-vs-commanded differences are ordinary servo error
+ARRIVAL_WARN_MM = 2.0                # warn if an absolute move ends further than this from its target
 TIME_PARAM = 6916                    # controller timestamp parameter used by get_position()
 
 
@@ -47,6 +50,7 @@ def scan_locations(end_mm: int, step_mm: int, start_mm: int = 0) -> List[int]:
 class CameraCartLego:
     def __init__(self, ip=CART_IP, esp32_port=ESP32_PORT, port=5006,
                  velocity_mm_s=None, acceleration_mm_s2=None):
+        """esp32_port=None connects to the cart controller only (no cameras / sensors)."""
         self.cartController = Controller(ip, port=port)
         self.cartAxle = Axis(0, "cart", ppu=1 / ENCODER_MM_PER_COUNT)
         self.com = BinaryCommunication()
@@ -55,6 +59,7 @@ class CameraCartLego:
         self.acceleration_mm_s2 = acceleration_mm_s2    # None -> controller's own ACC
         self.distance_sensors: List[URM14] = []
         self.esp32 = None
+        self.position_offset_mm = 0.0                   # see _controller_target()
 
         self.com.connect(self.cartController)
         try:
@@ -62,7 +67,12 @@ class CameraCartLego:
             self.com.enable_drive(self.cartAxle)        # raises ACRDriveError on fault; clears stale stops
             self.homed = self.get_home_successful()
             print(f"Already homed: {self.homed}")
-            self.esp32 = ESP32DataBridgeController(esp32_port)
+            try:
+                self._controller_target(0.0)            # measures and reports any position offset
+            except ACRTimeout as e:
+                print(f"{e}. It is measured again before each absolute move.")
+            if esp32_port:
+                self.esp32 = ESP32DataBridgeController(esp32_port)
         except BaseException:
             self.close()
             raise
@@ -81,8 +91,14 @@ class CameraCartLego:
     def add_urm14(self, urm14: URM14):
         self.distance_sensors.append(urm14)
 
+    def _require_esp32(self):
+        if self.esp32 is None:
+            raise RuntimeError("ESP32 is not connected (cart was opened without an esp32_port)")
+        return self.esp32
+
     def get_distance(self, sensor_id: int) -> Optional[float]:
         """Sensor-to-surface distance in mm, or None if the reading was invalid/timed out."""
+        self._require_esp32()
         try:
             d = self.esp32.get_distance(sensor_id)
         except BridgeError as e:
@@ -102,7 +118,7 @@ class CameraCartLego:
 
     def capture_images_wireless(self) -> bool:
         """Fire all camera relays; True if the cart's ESP32 confirmed the trigger."""
-        return self.esp32.trigger_camera()
+        return self._require_esp32().trigger_camera()
 
     # ---- status -----------------------------------------------------------------
     def get_home_successful(self):
@@ -113,6 +129,10 @@ class CameraCartLego:
 
     def get_moving_status(self):
         return self.com.is_moving(self.cartAxle)
+
+    def get_position_mm(self) -> float:
+        """Current position in mm (one controller round trip; used by the GUI)."""
+        return self.com.get_position(self.cartAxle)
 
     def get_position(self):
         """(controller_time, position in mm). Negative = downstream of the feeder boundary."""
@@ -126,6 +146,19 @@ class CameraCartLego:
                 DOWNSTREAM_LIMIT_MM - LIMIT_TOLERANCE_MM <= target_mm <= UPSTREAM_LIMIT_MM + LIMIT_TOLERANCE_MM):
             raise ValueError(f"Target {target_mm:.1f} mm is outside "
                              f"{DOWNSTREAM_LIMIT_MM}..{UPSTREAM_LIMIT_MM} mm")
+
+    def _controller_target(self, target_mm):
+        """Convert a target on the encoder scale (what get_position() reports) into the number the
+        controller needs. They differ when the controller holds a jog offset, e.g. after jogging in
+        ACR-View: a -150 mm offset would otherwise send a move to -11000 to -11150."""
+        if not self.get_moving_status():                # cannot be measured in motion: keep the last value
+            offset = self.com.get_position_offset(self.cartAxle)
+            if abs(offset) < OFFSET_DEADBAND_MM:
+                offset = 0.0
+            if abs(offset - self.position_offset_mm) >= OFFSET_DEADBAND_MM:
+                print(f"Controller position offset is {offset:.1f} mm; absolute moves are corrected for it.")
+            self.position_offset_mm = offset
+        return target_mm - self.position_offset_mm
 
     def jog_relative(self, distance_mm: float, downstream=True, blocking=True, timeout_s=300):
         """Move `distance_mm` (>= 0) downstream (negative direction) or upstream."""
@@ -145,9 +178,18 @@ class CameraCartLego:
                             "and move the cart home. After, open 'Terminal Emulator'. Send the commands in "
                             "order without the commas: PROG0, REN, RES X1")
         self._check_target(value)
-        self.com.move(self.cartAxle, value, relative=False,
+        self.com.move(self.cartAxle, self._controller_target(value), relative=False,
                       vel=self.velocity_mm_s, acc=self.acceleration_mm_s2,
                       wait=blocking, timeout=timeout_s)
+        if blocking:
+            try:
+                offset = self.com.get_position_offset(self.cartAxle)    # also waits for the cart to settle
+            except ACRTimeout:
+                offset = self.position_offset_mm
+            actual = self.com.get_position(self.cartAxle)
+            if abs(actual - value) > ARRIVAL_WARN_MM:
+                print(f"WARNING: asked for {value:.1f} mm but the cart is at {actual:.1f} mm "
+                      f"(controller offset {offset:.1f} mm).")
 
     def stop_all_motions(self):
         """Controlled stop (decelerates at DEC). Motion stays blocked until reset_kill()."""
